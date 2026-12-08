@@ -75,10 +75,17 @@ def get_catalog(offers):
             raise RuntimeError("Ozon /v3/product/list вернул неожиданный формат. Таблица не изменена.")
         if not items and page==0:
             raise RuntimeError("Ozon /v3/product/list вернул пустой каталог. Синхронизация остановлена; таблица не изменена.")
+        page_offers=[]
         for it in items:
             offer=normalize(it.get("offer_id") or it.get("offerId"))
-            if offer and offer in wanted:
-                found.add(offer)
+            if offer:
+                page_offers.append(offer)
+                if offer in wanted:
+                    found.add(offer)
+        if page==0:
+            print("Диагностика: первые артикулы из листа: "+repr(sorted(wanted)[:12]))
+            print("Диагностика: первые offer_id каталога: "+repr(page_offers[:12]))
+            print("Диагностика: поля элемента каталога: "+repr(list(items[0].keys()) if items else []))
         total=obj.get("total_items",total)
         next_id=normalize(obj.get("last_id"))
         print(f"Каталог Ozon: страница {page+1}, получено {len(items)}, совпадений {len(found)}"+(f", всего {total}" if total is not None else ""))
