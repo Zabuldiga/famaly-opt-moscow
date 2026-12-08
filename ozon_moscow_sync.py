@@ -5,110 +5,150 @@ GAS_SECRET=os.environ["GAS_SHARED_SECRET"]
 CLIENT_ID=os.environ["OZON_CLIENT_ID"]
 API_KEY=os.environ["OZON_API_KEY"]
 OZON="https://api-seller.ozon.ru"
+CATALOG_ENDPOINT="/v3/product/info/list"
+WAREHOUSES_ENDPOINT="/v2/warehouse/list"
 STOCKS_ENDPOINT="/v2/product/info/stocks-by-warehouse/fbs"
-WAREHOUSE_MARK="москва"
-BATCH_SIZE=1000
+BATCH_SIZE=100
 PAGE_LIMIT=1000
 
 def gas(payload):
     payload["secret"]=GAS_SECRET
     req=urllib.request.Request(GAS_URL,data=json.dumps(payload).encode(),headers={"Content-Type":"application/json"},method="POST")
-    with urllib.request.urlopen(req,timeout=90) as r: return json.loads(r.read().decode())
+    with urllib.request.urlopen(req,timeout=90) as r:
+        return json.loads(r.read().decode())
 
 def ozon(path,payload):
     req=urllib.request.Request(OZON+path,data=json.dumps(payload).encode(),headers={"Client-Id":CLIENT_ID,"Api-Key":API_KEY,"Content-Type":"application/json"},method="POST")
     try:
-        with urllib.request.urlopen(req,timeout=90) as r: return json.loads(r.read().decode())
+        with urllib.request.urlopen(req,timeout=60) as r:
+            return json.loads(r.read().decode())
     except urllib.error.HTTPError as e:
-        body=e.read().decode("utf-8","replace")[:2000]
-        raise RuntimeError(f"Ozon HTTP {e.code}: {body}") from e
+        body=e.read().decode("utf-8","replace")[:1200]
+        raise RuntimeError(f"Ozon API {path}: HTTP {e.code}: {body}") from e
 
-def response_root(resp):
-    return resp.get("result",resp) if isinstance(resp,dict) else resp
+def response_root(data):
+    return data.get("result",data) if isinstance(data,dict) else data
 
-def extract_items(resp):
-    root=response_root(resp)
-    if isinstance(root,list): return root
-    if isinstance(root,dict):
-        for k in ("products","items","stocks","rows","result"):
-            if isinstance(root.get(k),list): return root[k]
-    return []
+def extract_items(data):
+    obj=response_root(data)
+    if isinstance(obj,list): return obj,obj
+    if isinstance(obj,dict):
+        for key in ("items","stocks","products","rows","warehouse_stocks","warehouses"):
+            if isinstance(obj.get(key),list): return obj[key],obj
+        # tolerate one nested wrapper
+        for val in obj.values():
+            if isinstance(val,dict):
+                for key in ("items","stocks","products","rows","warehouses"):
+                    if isinstance(val.get(key),list): return val[key],val
+    return [],obj
 
-def fetch_batch_with_isolation(batch, stocks, skipped):
-    """A validation error can poison a batch. Bisect it until valid offers are kept
-    and individually rejected/incomplete offers are reported without aborting sync."""
-    cursor=""
-    seen_cursors=set()
-    try:
-        for page in range(100):
-            payload={"offer_id":batch,"limit":PAGE_LIMIT}
-            if cursor: payload["cursor"]=cursor
+def normalize(v):
+    return "" if v is None else str(v).strip()
+
+def get_moscow_warehouse():
+    data=ozon(WAREHOUSES_ENDPOINT,{})
+    items,_=extract_items(data)
+    matches=[]
+    for w in items:
+        name=normalize(w.get("name") or w.get("warehouse_name"))
+        wid=w.get("warehouse_id") or w.get("id")
+        if name.casefold()=="москва" and wid is not None:
+            matches.append((str(wid),name))
+    if len(matches)==1: return matches[0]
+    names=", ".join(normalize(w.get("name") or w.get("warehouse_name")) for w in items)
+    if len(matches)>1: raise RuntimeError("В Ozon найдено несколько складов с точным названием Москва; остановлено во избежание выбора не того склада.")
+    raise RuntimeError("Склад с точным именем Москва не найден. Склады API: "+(names or "список пуст"))
+
+def get_catalog(offers):
+    found=set()
+    unique=list(dict.fromkeys(o for o in offers if o))
+    for i in range(0,len(unique),BATCH_SIZE):
+        batch=unique[i:i+BATCH_SIZE]
+        data=ozon(CATALOG_ENDPOINT,{"offer_id":batch})
+        items,_=extract_items(data)
+        # API response shape must be recognizable; don't mislabel a malformed response as absent products.
+        if not items:
+            obj=response_root(data)
+            if isinstance(obj,dict) and obj:
+                raise RuntimeError("Не распознан ответ /v3/product/info/list. Таблица не изменена.")
+        for it in items:
+            offer=normalize(it.get("offer_id") or it.get("offerId"))
+            if offer: found.add(offer)
+        print(f"Проверка каталога Ozon: {min(i+len(batch),len(unique))}/{len(unique)}")
+    return found
+
+def item_qty(item):
+    for key in ("available","free_to_sell_amount","stock","quantity"):
+        if item.get(key) is not None:
+            try: return max(0,int(float(item[key])))
+            except (TypeError,ValueError): pass
+    if item.get("present") is not None:
+        try: return max(0,int(float(item["present"]))-int(float(item.get("reserved") or 0)))
+        except (TypeError,ValueError): pass
+    return None
+
+def get_moscow_stocks(offers,warehouse_id):
+    stock_map={}
+    unique=list(dict.fromkeys(o for o in offers if o))
+    for i in range(0,len(unique),BATCH_SIZE):
+        batch=unique[i:i+BATCH_SIZE]
+        cursor=""
+        seen=set()
+        for page in range(1000):
+            payload={"offer_id":batch,"limit":PAGE_LIMIT,"cursor":cursor}
             data=ozon(STOCKS_ENDPOINT,payload)
-            root=response_root(data)
-            items=extract_items(data)
-            for item in items:
-                offer=str(item.get("offer_id") or item.get("offerId") or "").strip()
-                if not offer or offer not in batch: continue
-                warehouse=str(item.get("warehouse_name") or item.get("warehouseName") or item.get("name") or "")
-                folded=warehouse.casefold()
-                if WAREHOUSE_MARK not in folded or "взлет" in folded or "взлёт" in folded: continue
-                try:
-                    present=int(item.get("present",item.get("stock",item.get("quantity",0))) or 0)
-                    reserved=int(item.get("reserved",0) or 0)
-                    free=item.get("free_stock")
-                    value=max(0,int(free)) if free is not None else max(0,present-reserved)
-                except (ValueError,TypeError):
-                    continue
-                stocks[offer]=stocks.get(offer,0)+value
-            if not isinstance(root,dict): break
-            next_cursor=str(root.get("cursor") or root.get("next_cursor") or "")
-            has_next=bool(root.get("has_next",root.get("has_more",False)))
-            if not has_next or not next_cursor or next_cursor==cursor or next_cursor in seen_cursors: break
-            seen_cursors.add(next_cursor)
-            cursor=next_cursor
-    except RuntimeError as exc:
-        msg=str(exc)
-        if "product creation incomplete" not in msg.casefold():
-            raise
-        if len(batch)==1:
-            skipped.append((batch[0],msg))
-            print(f"Пропущен артикул {batch[0]}: карточка не завершена/ошибка API")
-            return
-        mid=len(batch)//2
-        fetch_batch_with_isolation(batch[:mid],stocks,skipped)
-        fetch_batch_with_isolation(batch[mid:],stocks,skipped)
-
-def get_moscow_stocks(offers):
-    """Fetch up to 1000 offer IDs/request; isolate Ozon's incomplete-card errors."""
-    stocks={}
-    skipped=[]
-    unique=list(dict.fromkeys(str(x).strip() for x in offers if str(x).strip()))
-    for start in range(0,len(unique),BATCH_SIZE):
-        batch=unique[start:start+BATCH_SIZE]
-        fetch_batch_with_isolation(batch,stocks,skipped)
-        print(f"Ozon batches: {min(start+BATCH_SIZE,len(unique))}/{len(unique)} offer IDs")
-        if start+BATCH_SIZE<len(unique): time.sleep(0.15)
-    if skipped:
-        print(f"Внимание: не удалось получить данные по {len(skipped)} артикулам:")
-        for offer,reason in skipped[:30]: print(f"  - {offer}: {reason[:220]}")
-        if len(skipped)>30: print(f"  ... и ещё {len(skipped)-30}")
-    return stocks
+            items,meta=extract_items(data)
+            if not items:
+                obj=response_root(data)
+                if isinstance(obj,dict) and obj:
+                    raise RuntimeError("Не распознан ответ API остатков. Таблица не изменена.")
+                break
+            for it in items:
+                offer=normalize(it.get("offer_id") or it.get("offerId"))
+                if not offer: continue
+                nested=it.get("stocks")
+                candidates=nested if isinstance(nested,list) and nested else [it]
+                for st in candidates:
+                    if not isinstance(st,dict): continue
+                    wid=st.get("warehouse_id") or st.get("warehouseId")
+                    wname=normalize(st.get("warehouse_name") or st.get("name")).casefold()
+                    # Exact Moscow warehouse ID; name fallback only when API omitted ID.
+                    if (wid is not None and str(wid)==str(warehouse_id)) or (wid is None and wname=="москва"):
+                        q=item_qty(st)
+                        if q is not None: stock_map[offer]=stock_map.get(offer,0)+q
+            obj=response_root(data)
+            next_cursor=normalize(obj.get("cursor") or obj.get("next_cursor")) if isinstance(obj,dict) else ""
+            has_next=obj.get("has_next") if isinstance(obj,dict) else None
+            if not next_cursor or next_cursor==cursor or next_cursor in seen or has_next is False: break
+            seen.add(next_cursor); cursor=next_cursor
+        print(f"Остатки Москва: обработано {min(i+len(batch),len(unique))}/{len(unique)} артикулов")
+    return stock_map
 
 def main():
     read=gas({"action":"read_articles"})
     if not read.get("ok"): raise RuntimeError(read.get("error","Apps Script read failed"))
     articles=read.get("articles",[])
-    print("Артикулов в обоих блоках таблицы:",len(articles))
-    offers=list(dict.fromkeys(str(item.get("offer_id","")).strip() for item in articles if str(item.get("offer_id","")).strip()))
-    print("Уникальных артикулов для запроса Ozon:",len(offers))
-    stocks=get_moscow_stocks(offers)
+    offers=list(dict.fromkeys(normalize(x.get("offer_id")) for x in articles if normalize(x.get("offer_id"))))
+    print(f"Артикулов в таблице: {len(articles)}; уникальных: {len(offers)}")
+    warehouse_id,warehouse_name=get_moscow_warehouse()
+    print(f"Точный склад выбран: {warehouse_name}, ID {warehouse_id}. Склад Взлётная не используется.")
+    catalog=get_catalog(offers)
+    absent=set(offers)-catalog
+    print(f"Подтверждено в каталоге Ozon: {len(catalog)}; отсутствует: {len(absent)}")
+    stock_map=get_moscow_stocks(sorted(catalog),warehouse_id) if catalog else {}
     rows=[]
     for item in articles:
-        offer=str(item.get("offer_id","")).strip()
-        stock=stocks.get(offer)
-        # No numeric zero is written for missing/unmatched offers; status is shown in D where configured.
-        rows.append({"row":int(item["row"]),"stock_col":int(item["stock_col"]),"status_col":item.get("status_col"),"stock":stock,"status":"НЕ НАЙДЕН В OZON" if stock is None else "OK · Москва"})
+        offer=normalize(item.get("offer_id"))
+        is_absent=offer not in catalog
+        # Not found in catalog: status only, preserve old stock cell. Confirmed catalog item
+        # with no Moscow stock row is a real zero and is written as 0.
+        stock=None if is_absent else int(stock_map.get(offer,0))
+        rows.append({"row":int(item["row"]),"stock_col":int(item["stock_col"]),
+                     "status_col":item.get("status_col"),"stock":stock,
+                     "status":"НЕ НАЙДЕН В OZON" if is_absent else ""})
     result=gas({"action":"write_stocks","rows":rows})
     if not result.get("ok"): raise RuntimeError(result.get("error","Apps Script write failed"))
-    print("Завершено. Обновлено ячеек остатков:",result.get("updated"),"строк:",result.get("processed"))
-if __name__=="__main__": main()
+    print(f"Готово: обновлено остатков {result.get('updated')}; отмечено отсутствующих {result.get('not_found')}; строк обработано {result.get('processed')}.")
+
+if __name__=="__main__":
+    main()
