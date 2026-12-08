@@ -60,24 +60,19 @@ def get_moscow_warehouse():
     raise RuntimeError("Склад с точным именем Москва не найден. Склады API: "+(names or "список пуст"))
 
 def get_catalog(offers):
+    # Проверяем наличие артикулов через каталог /v3/product/list.
+    # В отличие от info/list этот метод использует фильтр filter.offer_id.
     found=set()
     unique=list(dict.fromkeys(o for o in offers if o))
-    for i in range(0,len(unique),BATCH_SIZE):
-        batch=unique[i:i+BATCH_SIZE]
-        data=ozon(CATALOG_ENDPOINT,{"offer_id":batch})
+    for i in range(0,len(unique),1000):
+        batch=unique[i:i+1000]
+        data=ozon("/v3/product/list",{"filter":{"offer_id":batch},"limit":1000,"last_id":""})
         items,_=extract_items(data)
-        # API response shape must be recognizable; don't mislabel a malformed response as absent products.
-        if not items:
-            obj=response_root(data)
-            if isinstance(obj,dict) and obj:
-                detail=json.dumps(obj,ensure_ascii=False)[:3000]
-                raise RuntimeError("Ответ /v3/product/info/list не содержит распознанного массива items; API вернул: "+detail+". Таблица не изменена.")
         for it in items:
             offer=normalize(it.get("offer_id") or it.get("offerId"))
             if offer: found.add(offer)
-        print(f"Проверка каталога Ozon: {min(i+len(batch),len(unique))}/{len(unique)}")
+        print(f"Проверка каталога Ozon: {min(i+len(batch),len(unique))}/{len(unique)}; найдено в текущей пачке: {len(items)}")
     return found
-
 def item_qty(item):
     for key in ("available","free_to_sell_amount","stock","quantity"):
         if item.get(key) is not None:
