@@ -131,6 +131,10 @@ def main():
     catalog=get_catalog(offers)
     absent=set(offers)-catalog
     print(f"Подтверждено в каталоге Ozon: {len(catalog)}; отсутствует: {len(absent)}")
+    # Fail closed: an empty catalog result for a populated sheet is almost certainly
+    # an API/query mismatch. Never mark every SKU absent or modify the spreadsheet.
+    if offers and not catalog:
+        raise RuntimeError("Каталог Ozon вернул 0 товаров при наличии артикула в таблице. Синхронизация остановлена: Google Sheet не изменена, чтобы не записать ложные статусы НЕ НАЙДЕН.")
     stock_map=get_moscow_stocks(sorted(catalog),warehouse_id) if catalog else {}
     rows=[]
     for item in articles:
