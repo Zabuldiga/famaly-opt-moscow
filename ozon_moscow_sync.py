@@ -5,7 +5,10 @@ GAS_SECRET=os.environ["GAS_SHARED_SECRET"]
 CLIENT_ID=os.environ["OZON_CLIENT_ID"]
 API_KEY=os.environ["OZON_API_KEY"]
 OZON="https://api-seller.ozon.ru"
+STOCKS_ENDPOINT="/v2/product/info/stocks-by-warehouse/fbs"
 WAREHOUSE_MARK="москва"
+BATCH_SIZE=1000
+PAGE_LIMIT=1000
 
 def gas(payload):
     payload["secret"]=GAS_SECRET
@@ -16,51 +19,68 @@ def ozon(path,payload):
     req=urllib.request.Request(OZON+path,data=json.dumps(payload).encode(),headers={"Client-Id":CLIENT_ID,"Api-Key":API_KEY,"Content-Type":"application/json"},method="POST")
     with urllib.request.urlopen(req,timeout=90) as r: return json.loads(r.read().decode())
 
+def response_root(resp):
+    return resp.get("result",resp) if isinstance(resp,dict) else resp
+
 def extract_items(resp):
-    root=resp.get("result",resp)
+    root=response_root(resp)
     if isinstance(root,list): return root
     if isinstance(root,dict):
-        for k in ("items","stocks","rows","products"):
+        for k in ("products","items","stocks","rows","result"):
             if isinstance(root.get(k),list): return root[k]
     return []
 
-def get_stock_for_offer(offer):
-    cursor=""; all_items=[]
-    for _ in range(20):
-        data=ozon("/v2/product/info/stocks-by-warehouse/fbs",{"offer_id":[offer],"limit":1000,"cursor":cursor})
-        root=data.get("result",data); all_items.extend(extract_items(data))
-        if not isinstance(root,dict): break
-        nxt=root.get("cursor") or root.get("next_cursor") or ""
-        if not root.get("has_next",root.get("has_more",False)) or not nxt or nxt==cursor: break
-        cursor=nxt
-    candidates=[]
-    for item in all_items:
-        oid=str(item.get("offer_id") or item.get("offerId") or "").strip()
-        if oid and oid!=offer: continue
-        wh=str(item.get("warehouse_name") or item.get("warehouseName") or item.get("name") or "")
-        if WAREHOUSE_MARK not in wh.casefold() or "взлет" in wh.casefold() or "взлёт" in wh.casefold(): continue
-        candidates.append(item)
-    if not candidates: return None,"Москва не найдена в ответе API"
-    total=0
-    for it in candidates:
-        try: total+=max(0,int(it.get("present",it.get("stock",it.get("quantity",0))) or 0)-int(it.get("reserved",0) or 0))
-        except (ValueError,TypeError): pass
-    return total,"OK · Москва"
+def get_moscow_stocks(offers):
+    """Fetch up to 1000 offer IDs per API call; paginate returned warehouse rows."""
+    stocks={}
+    unique=[str(x).strip() for x in offers if str(x).strip()]
+    for start in range(0,len(unique),BATCH_SIZE):
+        batch=unique[start:start+BATCH_SIZE]
+        cursor=""
+        seen_cursors=set()
+        for page in range(100):
+            payload={"offer_id":batch,"limit":PAGE_LIMIT,"cursor":cursor}
+            data=ozon(STOCKS_ENDPOINT,payload)
+            root=response_root(data)
+            items=extract_items(data)
+            for item in items:
+                offer=str(item.get("offer_id") or item.get("offerId") or "").strip()
+                if not offer or offer not in batch: continue
+                warehouse=str(item.get("warehouse_name") or item.get("warehouseName") or item.get("name") or "")
+                folded=warehouse.casefold()
+                if WAREHOUSE_MARK not in folded or "взлет" in folded or "взлёт" in folded: continue
+                try:
+                    present=int(item.get("present",item.get("stock",item.get("quantity",0))) or 0)
+                    reserved=int(item.get("reserved",0) or 0)
+                    free=item.get("free_stock")
+                    value=max(0,int(free)) if free is not None else max(0,present-reserved)
+                except (ValueError,TypeError):
+                    continue
+                stocks[offer]=stocks.get(offer,0)+value
+            if not isinstance(root,dict): break
+            next_cursor=str(root.get("cursor") or root.get("next_cursor") or "")
+            has_next=bool(root.get("has_next",root.get("has_more",False)))
+            if not has_next or not next_cursor or next_cursor==cursor or next_cursor in seen_cursors: break
+            seen_cursors.add(next_cursor)
+            cursor=next_cursor
+        if start+BATCH_SIZE<len(unique): time.sleep(0.15)
+        print(f"Ozon batches: {min(start+BATCH_SIZE,len(unique))}/{len(unique)} offer IDs")
+    return stocks
 
 def main():
     read=gas({"action":"read_articles"})
     if not read.get("ok"): raise RuntimeError(read.get("error","Apps Script read failed"))
     articles=read.get("articles",[])
-    print("Артикулов в обоих блоках:",len(articles))
+    print("Артикулов в обоих блоках таблицы:",len(articles))
+    offers=list(dict.fromkeys(str(item.get("offer_id","")).strip() for item in articles if str(item.get("offer_id","")).strip()))
+    print("Уникальных артикулов для запроса Ozon:",len(offers))
+    stocks=get_moscow_stocks(offers)
     rows=[]
-    for n,item in enumerate(articles,1):
-        try:
-            stock,status=get_stock_for_offer(str(item["offer_id"]).strip())
-            rows.append({"row":int(item["row"]),"stock_col":int(item["stock_col"]),"status_col":item.get("status_col"),"stock":stock,"status":status if stock is not None else "НЕ ОБНОВЛЕНО · "+status})
-        except Exception as e:
-            rows.append({"row":int(item["row"]),"stock_col":int(item["stock_col"]),"status_col":item.get("status_col"),"stock":None,"status":"API ERROR: "+str(e)[:180]})
-        if n%25==0: print(f"Обработано {n}/{len(articles)}")
-        time.sleep(0.08)
+    for item in articles:
+        offer=str(item.get("offer_id","")).strip()
+        stock=stocks.get(offer)
+        status="OK · Москва" if stock is not None else "НЕ ОБНОВЛЕНО · Москва не найдена в ответе API"
+        rows.append({"row":int(item["row"]),"stock_col":int(item["stock_col"]),"status_col":item.get("status_col"),"stock":stock,"status":status})
     result=gas({"action":"write_stocks","rows":rows})
     if not result.get("ok"): raise RuntimeError(result.get("error","Apps Script write failed"))
     print("Завершено. Обновлено ячеек остатков:",result.get("updated"),"строк:",result.get("processed"))
