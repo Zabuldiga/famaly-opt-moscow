@@ -103,15 +103,11 @@ def main():
     print("Уникальных артикулов для запроса Ozon:",len(offers))
     stocks=get_moscow_stocks(offers)
     rows=[]
-    missing=set()
     for item in articles:
         offer=str(item.get("offer_id","")).strip()
         stock=stocks.get(offer)
-        # For known absent/incomplete products, leave the stock cell unchanged (never write 0)
-        # and mark the adjacent status column with the explicit Ozon-not-found status.
-        if offer in missing:
-            stock=None
-        rows.append({"row":int(item["row"]),"stock_col":int(item["stock_col"]),"status_col":None,"stock":stock,"status":"НЕ НАЙДЕН В OZON" if stock is None else "OK · Москва"})
+        # No numeric zero is written for missing/unmatched offers; status is shown in D where configured.
+        rows.append({"row":int(item["row"]),"stock_col":int(item["stock_col"]),"status_col":item.get("status_col"),"stock":stock,"status":"НЕ НАЙДЕН В OZON" if stock is None else "OK · Москва"})
     result=gas({"action":"write_stocks","rows":rows})
     if not result.get("ok"): raise RuntimeError(result.get("error","Apps Script write failed"))
     print("Завершено. Обновлено ячеек остатков:",result.get("updated"),"строк:",result.get("processed"))
