@@ -1,6 +1,8 @@
 name: Ozon Moscow FBS stock sync
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * *' # 06:00 Moscow (UTC+3)
 permissions:
   contents: read
 jobs:
