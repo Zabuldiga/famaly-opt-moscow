@@ -25,7 +25,9 @@ function doPost(e) {
           });
         });
       }
-      return json({ok:true,articles:articles});
+      const preview = sheet.getRange(1,1,Math.min(10,last||10),8).getDisplayValues();
+      const formulas = sheet.getRange(1,1,Math.min(10,last||10),8).getFormulas();
+      return json({ok:true,articles:articles,diagnostic:{sheet_name:sheet.getName(),last_row:last,preview:preview,formulas:formulas}});
     }
     if (payload.action === 'write_stocks') {
       if (!Array.isArray(payload.rows)) throw new Error('rows должен быть массивом');
