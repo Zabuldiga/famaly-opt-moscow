@@ -147,7 +147,7 @@ def get_moscow_stocks(offers,warehouse_id):
 def main():
     read=gas({"action":"read_articles"})
     if not read.get("ok"): raise RuntimeError(read.get("error","Apps Script read failed"))
-    articles=read.get("articles",[])
+    articles=read.get("articles",[])\n    if read.get("diagnostic"): print("Диагностика листа: "+json.dumps(read["diagnostic"],ensure_ascii=False))
     offers=list(dict.fromkeys(normalize(x.get("offer_id")) for x in articles if normalize(x.get("offer_id"))))
     print(f"Артикулов в таблице: {len(articles)}; уникальных: {len(offers)}")
     warehouse_id,warehouse_name=get_moscow_warehouse()
