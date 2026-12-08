@@ -60,41 +60,43 @@ def get_moscow_warehouse():
     raise RuntimeError("Склад с точным именем Москва не найден. Склады API: "+(names or "список пуст"))
 
 def get_catalog(offers):
-    # Надёжно выгружаем каталог Ozon страницами, затем пересекаем с артикулами листа.
-    # Так исключаем неоднозначность фильтра offer_id и получаем фактические offer_id.
+    # Ozon отдаёт архив отдельной выборкой visibility=ARCHIVED.
+    # Проверяем оба состояния, аккумулируя найденные offer_id.
     wanted=set(o for o in offers if o)
     found=set()
-    last_id=""
-    seen=set()
-    total=None
-    for page in range(1000):
-        payload={"filter":{"visibility":"ALL"},"limit":1000,"last_id":last_id}
-        data=ozon("/v3/product/list",payload)
-        items,obj=extract_items(data)
-        if not isinstance(obj,dict) or not isinstance(items,list):
-            raise RuntimeError("Ozon /v3/product/list вернул неожиданный формат. Таблица не изменена.")
-        if not items and page==0:
-            raise RuntimeError("Ozon /v3/product/list вернул пустой каталог. Синхронизация остановлена; таблица не изменена.")
-        page_offers=[]
-        for it in items:
-            offer=normalize(it.get("offer_id") or it.get("offerId"))
-            if offer:
-                page_offers.append(offer)
-                if offer in wanted:
-                    found.add(offer)
-        if page==0:
-            print("Диагностика: первые артикулы из листа: "+repr(sorted(wanted)[:12]))
-            print("Диагностика: первые offer_id каталога: "+repr(page_offers[:12]))
-            print("Диагностика: поля элемента каталога: "+repr(list(items[0].keys()) if items else []))
-        total=obj.get("total_items",total)
-        next_id=normalize(obj.get("last_id"))
-        print(f"Каталог Ozon: страница {page+1}, получено {len(items)}, совпадений {len(found)}"+(f", всего {total}" if total is not None else ""))
-        if not items or not next_id or next_id==last_id or next_id in seen:
-            break
-        seen.add(next_id)
-        last_id=next_id
-    else:
-        raise RuntimeError("Превышен лимит страниц каталога Ozon; таблица не изменена.")
+    for visibility in ("ALL","ARCHIVED"):
+        last_id=""
+        seen=set()
+        total=None
+        for page in range(1000):
+            payload={"filter":{"visibility":visibility},"limit":1000,"last_id":last_id}
+            data=ozon("/v3/product/list",payload)
+            items,obj=extract_items(data)
+            if not isinstance(obj,dict) or not isinstance(items,list):
+                raise RuntimeError(f"Ozon /v3/product/list ({visibility}) вернул неожиданный формат. Таблица не изменена.")
+            if not items and page==0:
+                # An empty archived subset is legitimate; an empty ALL subset is suspicious.
+                if visibility=="ALL":
+                    raise RuntimeError("Ozon /v3/product/list вернул пустой активный каталог. Синхронизация остановлена; таблица не изменена.")
+                break
+            page_offers=[]
+            for it in items:
+                offer=normalize(it.get("offer_id") or it.get("offerId"))
+                if offer:
+                    page_offers.append(offer)
+                    if offer in wanted:
+                        found.add(offer)
+            if page==0:
+                print(f"Диагностика {visibility}: первые offer_id: "+repr(page_offers[:12]))
+            total=obj.get("total_items",total)
+            next_id=normalize(obj.get("last_id"))
+            print(f"Каталог Ozon [{visibility}]: страница {page+1}, получено {len(items)}, совпадений всего {len(found)}"+(f", товаров в выборке {total}" if total is not None else ""))
+            if not items or not next_id or next_id==last_id or next_id in seen:
+                break
+            seen.add(next_id)
+            last_id=next_id
+        else:
+            raise RuntimeError(f"Превышен лимит страниц каталога Ozon ({visibility}); таблица не изменена.")
     return found
 
 def item_qty(item):
