@@ -70,7 +70,8 @@ def get_catalog(offers):
         if not items:
             obj=response_root(data)
             if isinstance(obj,dict) and obj:
-                raise RuntimeError("Не распознан ответ /v3/product/info/list. Таблица не изменена.")
+                detail=json.dumps(obj,ensure_ascii=False)[:3000]
+                raise RuntimeError("Ответ /v3/product/info/list не содержит распознанного массива items; API вернул: "+detail+". Таблица не изменена.")
         for it in items:
             offer=normalize(it.get("offer_id") or it.get("offerId"))
             if offer: found.add(offer)
