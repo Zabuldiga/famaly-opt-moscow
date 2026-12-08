@@ -68,7 +68,7 @@ def fetch_batch_with_isolation(batch, stocks, skipped):
             cursor=next_cursor
     except RuntimeError as exc:
         msg=str(exc)
-        if "product creation incomplete" not in msg.casefold() and len(batch)>1:
+        if "product creation incomplete" not in msg.casefold():
             raise
         if len(batch)==1:
             skipped.append((batch[0],msg))
