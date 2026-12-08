@@ -60,19 +60,36 @@ def get_moscow_warehouse():
     raise RuntimeError("Склад с точным именем Москва не найден. Склады API: "+(names or "список пуст"))
 
 def get_catalog(offers):
-    # Проверяем наличие артикулов через каталог /v3/product/list.
-    # В отличие от info/list этот метод использует фильтр filter.offer_id.
+    # Надёжно выгружаем каталог Ozon страницами, затем пересекаем с артикулами листа.
+    # Так исключаем неоднозначность фильтра offer_id и получаем фактические offer_id.
+    wanted=set(o for o in offers if o)
     found=set()
-    unique=list(dict.fromkeys(o for o in offers if o))
-    for i in range(0,len(unique),1000):
-        batch=unique[i:i+1000]
-        data=ozon("/v3/product/list",{"filter":{"offer_id":batch},"limit":1000,"last_id":""})
-        items,_=extract_items(data)
+    last_id=""
+    seen=set()
+    total=None
+    for page in range(1000):
+        payload={"filter":{"visibility":"ALL"},"limit":1000,"last_id":last_id}
+        data=ozon("/v3/product/list",payload)
+        items,obj=extract_items(data)
+        if not isinstance(obj,dict) or not isinstance(items,list):
+            raise RuntimeError("Ozon /v3/product/list вернул неожиданный формат. Таблица не изменена.")
+        if not items and page==0:
+            raise RuntimeError("Ozon /v3/product/list вернул пустой каталог. Синхронизация остановлена; таблица не изменена.")
         for it in items:
             offer=normalize(it.get("offer_id") or it.get("offerId"))
-            if offer: found.add(offer)
-        print(f"Проверка каталога Ozon: {min(i+len(batch),len(unique))}/{len(unique)}; найдено в текущей пачке: {len(items)}")
+            if offer and offer in wanted:
+                found.add(offer)
+        total=obj.get("total_items",total)
+        next_id=normalize(obj.get("last_id"))
+        print(f"Каталог Ozon: страница {page+1}, получено {len(items)}, совпадений {len(found)}"+(f", всего {total}" if total is not None else ""))
+        if not items or not next_id or next_id==last_id or next_id in seen:
+            break
+        seen.add(next_id)
+        last_id=next_id
+    else:
+        raise RuntimeError("Превышен лимит страниц каталога Ozon; таблица не изменена.")
     return found
+
 def item_qty(item):
     for key in ("available","free_to_sell_amount","stock","quantity"):
         if item.get(key) is not None:
