@@ -1,4 +1,4 @@
-import os, json, time, urllib.request
+import os, json, time, urllib.request, urllib.error
 
 GAS_URL=os.environ["GAS_WEB_APP_URL"].strip()
 GAS_SECRET=os.environ["GAS_SHARED_SECRET"]
@@ -17,7 +17,11 @@ def gas(payload):
 
 def ozon(path,payload):
     req=urllib.request.Request(OZON+path,data=json.dumps(payload).encode(),headers={"Client-Id":CLIENT_ID,"Api-Key":API_KEY,"Content-Type":"application/json"},method="POST")
-    with urllib.request.urlopen(req,timeout=90) as r: return json.loads(r.read().decode())
+    try:
+        with urllib.request.urlopen(req,timeout=90) as r: return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        body=e.read().decode("utf-8","replace")[:2000]
+        raise RuntimeError(f"Ozon HTTP {e.code}: {body}") from e
 
 def response_root(resp):
     return resp.get("result",resp) if isinstance(resp,dict) else resp
@@ -39,7 +43,8 @@ def get_moscow_stocks(offers):
         cursor=""
         seen_cursors=set()
         for page in range(100):
-            payload={"offer_id":batch,"limit":PAGE_LIMIT,"cursor":cursor}
+            payload={"offer_id":batch,"limit":PAGE_LIMIT}
+            if cursor: payload["cursor"]=cursor
             data=ozon(STOCKS_ENDPOINT,payload)
             root=response_root(data)
             items=extract_items(data)
