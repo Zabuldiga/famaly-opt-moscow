@@ -1,5 +1,5 @@
-const SPREADSHEET_ID = '1IrilWFzxuTn_w6XLQlNrQUpioiRQ941kOuMvUO-UXxQ';
-const SHEET_GID = 241753362;
+const SPREADSHEET_ID = '11WgGifLWsLvqD-x1LktbxCsH5iVfXNqIDsjP3EZzQ4A';
+const SHEET_GID = 1245485868;
 const FIRST_DATA_ROW = 3;
 // Two independent blocks on the same worksheet:
 // A:C = article, name, stock; D = status for left block.
