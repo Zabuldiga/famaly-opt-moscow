@@ -4,7 +4,7 @@ const FIRST_DATA_ROW = 3;
 // Two independent blocks on the same worksheet:
 // A:C = article, name, stock; D = status for left block.
 // E:G = article, name, stock. Do not touch F (name) or other columns.
-const BLOCKS = [{articleCol:1, stockCol:3, statusCol:4}, {articleCol:5, stockCol:7, statusCol:null}];
+const BLOCKS = [{articleCol:1, stockCol:3, statusCol:4}, {articleCol:5, stockCol:7, statusCol:8}];
 
 function doPost(e) {
   try {
@@ -29,20 +29,49 @@ function doPost(e) {
     }
     if (payload.action === 'write_stocks') {
       if (!Array.isArray(payload.rows)) throw new Error('rows должен быть массивом');
-      let updated=0, statuses=0;
+      let updated=0, statuses=0, notFound=0;
       payload.rows.forEach(item=>{
         const row=Number(item.row), stockCol=Number(item.stock_col), statusCol=item.status_col===null?null:Number(item.status_col);
-        if (!Number.isInteger(row)||row<FIRST_DATA_ROW||![3,7].includes(stockCol)) return;
-        // Stock values only go to C/G; never write 0 for an unmatched offer.
+        if (!Number.isInteger(row)||row<FIRST_DATA_ROW||![3,7].includes(stockCol)||![4,8].includes(statusCol)) return;
+        // Missing from Ozon catalog: stock is null, preserve prior numeric cell.
+        // Confirmed catalog item with no Moscow row is sent as numeric zero.
         if (item.stock!==null&&item.stock!==undefined&&Number.isFinite(Number(item.stock))) {
           sheet.getRange(row,stockCol).setValue(Number(item.stock)); updated++;
         }
-        // D is the explicit status column configured for the left block.
-        if (statusCol===4 && item.status) { sheet.getRange(row,4).setValue(String(item.status).slice(0,250)); statuses++; }
+        if (item.status!==undefined) {
+          sheet.getRange(row,statusCol).setValue(String(item.status).slice(0,250));
+          statuses++;
+          if (String(item.status).indexOf('НЕ НАЙДЕН')>=0) notFound++;
+        }
       });
-      return json({ok:true,updated:updated,statuses:statuses,processed:payload.rows.length});
+      // Match the Windows utility: missing catalog offers first; then positive stock
+      // descending; zero-stock offers last. Sort each four-column block independently.
+      sortProductBlock(sheet,1,4);
+      sortProductBlock(sheet,5,4);
+      return json({ok:true,updated:updated,statuses:statuses,not_found:notFound,processed:payload.rows.length});
     }
     throw new Error('Unknown action');
   } catch(err) { return json({ok:false,error:String(err&&err.message||err)}); }
 }
 function json(obj) { return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON); }
+
+function sortProductBlock(sheet, startCol, width) {
+  const last=sheet.getLastRow();
+  if (last<FIRST_DATA_ROW) return;
+  const range=sheet.getRange(FIRST_DATA_ROW,startCol,last-FIRST_DATA_ROW+1,width);
+  const values=range.getValues();
+  const records=values.filter(row=>row.some(v=>v!==''&&v!==null));
+  const stockIndex=2, statusIndex=3;
+  function key(row) {
+    const status=String(row[statusIndex]||'').toUpperCase();
+    const q=Number(row[stockIndex]);
+    if (status.indexOf('НЕ НАЙДЕН')>=0) return [0,0,String(row[0]||'').toLowerCase()];
+    if (Number.isFinite(q)&&q>0) return [1,-q,String(row[0]||'').toLowerCase()];
+    if (Number.isFinite(q)&&q===0) return [3,0,String(row[0]||'').toLowerCase()];
+    return [2,0,String(row[0]||'').toLowerCase()];
+  }
+  records.sort((a,b)=>{const x=key(a),y=key(b);for(let i=0;i<x.length;i++){if(x[i]<y[i])return -1;if(x[i]>y[i])return 1;}return 0;});
+  const output=records.concat(Array(values.length-records.length).fill(null).map(()=>Array(width).fill('')));
+  range.clearContent();
+  if(output.length) range.setValues(output);
+}
