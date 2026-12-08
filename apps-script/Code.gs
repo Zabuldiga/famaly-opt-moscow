@@ -29,17 +29,16 @@ function doPost(e) {
     }
     if (payload.action === 'write_stocks') {
       if (!Array.isArray(payload.rows)) throw new Error('rows должен быть массивом');
-      let updated=0, statuses=0;
+      let updated=0;
       payload.rows.forEach(item=>{
-        const row=Number(item.row), stockCol=Number(item.stock_col), statusCol=item.status_col===null?null:Number(item.status_col);
+        const row=Number(item.row), stockCol=Number(item.stock_col);
         if (!Number.isInteger(row)||row<FIRST_DATA_ROW||![3,7].includes(stockCol)) return;
+        // Write ONLY stock columns C/G. Never alter product names or status columns.
         if (item.stock!==null&&item.stock!==undefined&&Number.isFinite(Number(item.stock))) {
           sheet.getRange(row,stockCol).setValue(Number(item.stock)); updated++;
         }
-        // Status column D is only for the left A:C block; right block has no status column.
-        if (statusCol===4 && item.status) { sheet.getRange(row,4).setValue(String(item.status).slice(0,250)); statuses++; }
       });
-      return json({ok:true,updated:updated,statuses:statuses,processed:payload.rows.length});
+      return json({ok:true,updated:updated,processed:payload.rows.length});
     }
     throw new Error('Unknown action');
   } catch(err) { return json({ok:false,error:String(err&&err.message||err)}); }
