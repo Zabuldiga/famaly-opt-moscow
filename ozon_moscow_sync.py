@@ -34,14 +34,12 @@ def extract_items(resp):
             if isinstance(root.get(k),list): return root[k]
     return []
 
-def get_moscow_stocks(offers):
-    """Fetch up to 1000 offer IDs per API call; paginate returned warehouse rows."""
-    stocks={}
-    unique=[str(x).strip() for x in offers if str(x).strip()]
-    for start in range(0,len(unique),BATCH_SIZE):
-        batch=unique[start:start+BATCH_SIZE]
-        cursor=""
-        seen_cursors=set()
+def fetch_batch_with_isolation(batch, stocks, skipped):
+    """A validation error can poison a batch. Bisect it until valid offers are kept
+    and individually rejected/incomplete offers are reported without aborting sync."""
+    cursor=""
+    seen_cursors=set()
+    try:
         for page in range(100):
             payload={"offer_id":batch,"limit":PAGE_LIMIT}
             if cursor: payload["cursor"]=cursor
@@ -68,8 +66,32 @@ def get_moscow_stocks(offers):
             if not has_next or not next_cursor or next_cursor==cursor or next_cursor in seen_cursors: break
             seen_cursors.add(next_cursor)
             cursor=next_cursor
-        if start+BATCH_SIZE<len(unique): time.sleep(0.15)
+    except RuntimeError as exc:
+        msg=str(exc)
+        if "product creation incomplete" not in msg.casefold() and len(batch)>1:
+            raise
+        if len(batch)==1:
+            skipped.append((batch[0],msg))
+            print(f"Пропущен артикул {batch[0]}: карточка не завершена/ошибка API")
+            return
+        mid=len(batch)//2
+        fetch_batch_with_isolation(batch[:mid],stocks,skipped)
+        fetch_batch_with_isolation(batch[mid:],stocks,skipped)
+
+def get_moscow_stocks(offers):
+    """Fetch up to 1000 offer IDs/request; isolate Ozon's incomplete-card errors."""
+    stocks={}
+    skipped=[]
+    unique=list(dict.fromkeys(str(x).strip() for x in offers if str(x).strip()))
+    for start in range(0,len(unique),BATCH_SIZE):
+        batch=unique[start:start+BATCH_SIZE]
+        fetch_batch_with_isolation(batch,stocks,skipped)
         print(f"Ozon batches: {min(start+BATCH_SIZE,len(unique))}/{len(unique)} offer IDs")
+        if start+BATCH_SIZE<len(unique): time.sleep(0.15)
+    if skipped:
+        print(f"Внимание: не удалось получить данные по {len(skipped)} артикулам:")
+        for offer,reason in skipped[:30]: print(f"  - {offer}: {reason[:220]}")
+        if len(skipped)>30: print(f"  ... и ещё {len(skipped)-30}")
     return stocks
 
 def main():
@@ -85,7 +107,7 @@ def main():
         offer=str(item.get("offer_id","")).strip()
         stock=stocks.get(offer)
         status="OK · Москва" if stock is not None else "НЕ ОБНОВЛЕНО · Москва не найдена в ответе API"
-        rows.append({"row":int(item["row"]),"stock_col":int(item["stock_col"]),"status_col":item.get("status_col"),"stock":stock,"status":status})
+        rows.append({"row":int(item["row"]),"stock_col":int(item["stock_col"]),"status_col":None,"stock":stock,"status":status})
     result=gas({"action":"write_stocks","rows":rows})
     if not result.get("ok"): raise RuntimeError(result.get("error","Apps Script write failed"))
     print("Завершено. Обновлено ячеек остатков:",result.get("updated"),"строк:",result.get("processed"))
